@@ -26,4 +26,5 @@ def build_invoice_pdf(invoice_id):
         total=info["total"],
         notes=info["notes"],
         status=info["status"],
+        client_invoice_no=info.get("client_invoice_no", ""),
     )

@@ -146,6 +146,9 @@ def create_tables():
         status TEXT DEFAULT 'unpaid',
         archived INTEGER DEFAULT 0,
         paid_by_receipts INTEGER DEFAULT 0,
+        client_invoice_no TEXT DEFAULT '',
+        payment_method TEXT DEFAULT '',
+        payment_details TEXT DEFAULT '',
         FOREIGN KEY(client_id) REFERENCES clients(id)
     )
     """)
@@ -160,6 +163,7 @@ def create_tables():
         price REAL,
         total REAL,
         description TEXT,
+        barcode TEXT DEFAULT '',
         FOREIGN KEY(invoice_id) REFERENCES invoices(id)
     )
     """)
@@ -317,7 +321,10 @@ def get_invoice_info(invoice_id):
             invoices.total,
             invoices.notes,
             invoices.status,
-            invoices.archived
+            invoices.archived,
+            COALESCE(invoices.client_invoice_no, ''),
+            COALESCE(invoices.payment_method, ''),
+            COALESCE(invoices.payment_details, '')
 
         FROM invoices
 
@@ -347,6 +354,9 @@ def get_invoice_info(invoice_id):
         "notes",
         "status",
         "archived",
+        "client_invoice_no",
+        "payment_method",
+        "payment_details",
     )
 
     return dict(zip(keys, data))
@@ -882,17 +892,57 @@ def get_client_statement(client_id, start=None, end=None,
 # ======================
 
 # ➕ إضافة فاتورة
-def save_invoice(client_id, date, items, tax_percent=0, discount_percent=0, notes=""):
+def save_invoice(client_id, date, items, tax_percent=0, discount_percent=0,
+                 notes="", client_invoice_no="", payment_method="",
+                 payment_details="", payments=None):
+    """يحفظ فاتورة جديدة ويرجع رقمها (id). التفاصيل في save_invoice_full."""
+
+    return save_invoice_full(
+        client_id, date, items,
+        tax_percent=tax_percent, discount_percent=discount_percent,
+        notes=notes, client_invoice_no=client_invoice_no,
+        payment_method=payment_method, payment_details=payment_details,
+        payments=payments,
+    )["id"]
+
+
+def save_invoice_full(client_id, date, items, tax_percent=0,
+                      discount_percent=0, notes="", client_invoice_no="",
+                      payment_method="", payment_details="", payments=None):
+    """
+    ينشئ فاتورة، وإن وُجدت دفعات يُصدر لها سندات قبض في نفس المعاملة
+    (فإن فشل أي جزء لا يُحفظ شيء).
+
+    payments: قائمة {method, amount, reference} حيث method إمّا وسيلة دفع
+    فعلية (RECEIPT_PAYMENT_METHODS) فيُصدَر بها سند قبض، أو "store_credit"
+    فيُخصم المبلغ من رصيد العميل المحفوظ لدينا.
+    ما لم يُدفع يبقى متبقياً على الفاتورة أي على حساب العميل.
+
+    يرجع {"id", "invoice_number", "receipt_ids", "paid"}.
+    """
+    date = _clean_date(date)
+    client_invoice_no = str(client_invoice_no or "").strip()
+    payment_method = _clean_invoice_payment_method(payment_method)
+
     totals = _calculate_invoice_totals(
         items,
         discount_percent=discount_percent,
         tax_percent=tax_percent
     )
 
+    lines = _clean_payment_lines(payments, totals["total"])
+
     invoice_number = generate_invoice_number()
 
     with db_connection() as conn:
         cursor = conn.cursor()
+
+        if not conn.execute(
+            "SELECT 1 FROM clients WHERE id = ?", (client_id,)
+        ).fetchone():
+            raise ValueError("العميل غير موجود")
+
+        _check_client_invoice_no(conn, client_id, client_invoice_no)
 
         cursor.execute(
             """
@@ -906,9 +956,12 @@ def save_invoice(client_id, date, items, tax_percent=0, discount_percent=0, note
                 total,
                 date,
                 invoice_number,
-                notes
+                notes,
+                client_invoice_no,
+                payment_method,
+                payment_details
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 client_id,
@@ -920,27 +973,384 @@ def save_invoice(client_id, date, items, tax_percent=0, discount_percent=0, note
                 totals["total"],
                 date,
                 invoice_number,
-                notes or ""
+                notes or "",
+                client_invoice_no,
+                payment_method,
+                (payment_details or "").strip(),
             )
         )
 
         invoice_id = cursor.lastrowid
 
-        for item in items:
-            cursor.execute("""
-                INSERT INTO invoice_items
-                (invoice_id, item_name, description, quantity, price, total)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (
-                invoice_id,
-                item["name"],
-                item.get("desc", ""),
-                item["qty"],
-                item["price"],
-                item["total"]
+        _insert_invoice_items(cursor, invoice_id, items)
+
+        receipt_ids = _record_invoice_payments(
+            conn, cursor, client_id, invoice_id, invoice_number, date, lines
+        )
+
+        # الدفعات قد تغطي الإجمالي → تصبح الفاتورة «مدفوعة» تلقائياً
+        _sync_invoice_payment(conn, invoice_id)
+
+    return {
+        "id": invoice_id,
+        "invoice_number": invoice_number,
+        "receipt_ids": receipt_ids,
+        "paid": _money(sum(line["amount"] for line in lines)),
+    }
+
+
+# ----------------------
+# أدوات الفاتورة الجديدة (0.2.0)
+# ----------------------
+def _insert_invoice_items(cursor, invoice_id, items):
+    for item in items:
+        cursor.execute("""
+            INSERT INTO invoice_items
+            (invoice_id, item_name, description, quantity, price, total,
+             barcode)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            invoice_id,
+            item["name"],
+            item.get("desc", ""),
+            item["qty"],
+            item["price"],
+            item["total"],
+            str(item.get("barcode") or "").strip(),
+        ))
+
+    _remember_sale_products(cursor, items)
+
+
+def _remember_sale_products(cursor, items):
+    """يحفظ اسم الصنف ووصفه وآخر سعر بيع للأصناف ذات الباركود."""
+
+    for item in items:
+        barcode = str(item.get("barcode") or "").strip()
+
+        if not barcode:
+            continue
+
+        cursor.execute(
+            """
+            INSERT INTO products (barcode, name, description, last_price,
+                                  sale_price, updated_at)
+            VALUES (?, ?, ?, 0, ?, date('now'))
+            ON CONFLICT(barcode) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                sale_price = excluded.sale_price,
+                updated_at = excluded.updated_at
+            """,
+            (barcode, item["name"], item.get("desc", ""), item["price"])
+        )
+
+
+def get_product_for_sale(barcode):
+    """
+    الصنف المعروف لهذا الباركود (من أوامر الشراء أو فواتير سابقة):
+    {barcode, name, desc, sale_price, purchase_price} أو None.
+    sale_price = 0 إن لم يُبَع من قبل.
+    """
+    barcode = str(barcode or "").strip()
+
+    if not barcode:
+        return None
+
+    conn = connect()
+
+    try:
+        row = conn.execute(
+            "SELECT barcode, name, COALESCE(description, ''), "
+            "COALESCE(sale_price, 0), COALESCE(last_price, 0) "
+            "FROM products WHERE barcode = ?",
+            (barcode,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if not row:
+        return None
+
+    return {
+        "barcode": row[0],
+        "name": row[1],
+        "desc": row[2],
+        "sale_price": row[3],
+        "purchase_price": row[4],
+    }
+
+
+def get_invoice_items_full(invoice_id):
+    """أصناف الفاتورة كقواميس (تتضمن الباركود): name, desc, qty, price, total, barcode."""
+
+    conn = connect()
+
+    try:
+        rows = conn.execute(
+            """
+            SELECT item_name, COALESCE(description, ''), quantity, price,
+                   total, COALESCE(barcode, '')
+            FROM invoice_items
+            WHERE invoice_id = ?
+            ORDER BY id
+            """,
+            (invoice_id,)
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return [
+        {
+            "name": name, "desc": desc, "qty": qty, "price": price,
+            "total": total, "barcode": barcode,
+        }
+        for name, desc, qty, price, total, barcode in rows
+    ]
+
+
+def next_client_invoice_number():
+    """
+    رقم فاتورة العميل المقترح: يبدأ من 1 ثم يتسلسل (أكبر رقم صرف + 1).
+    الأرقام غير الرقمية المكتوبة يدوياً لا تؤثر على التسلسل.
+    """
+    conn = connect()
+
+    try:
+        rows = conn.execute(
+            "SELECT client_invoice_no FROM invoices"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    last = 0
+
+    for (number,) in rows:
+        text = str(number or "").strip()
+
+        if text.isdigit():
+            last = max(last, int(text))
+
+    return str(last + 1)
+
+
+def preview_invoice_number():
+    """رقم الفاتورة التلقائي القادم (للعرض فقط؛ يُحجز فعلياً عند الحفظ)."""
+    return generate_invoice_number()
+
+
+def _check_client_invoice_no(conn, client_id, number, exclude_invoice_id=None):
+    """لا يتكرر رقم فاتورة العميل لنفس العميل بين الفواتير غير الملغاة."""
+
+    if not number:
+        return
+
+    row = conn.execute(
+        """
+        SELECT invoice_number FROM invoices
+        WHERE client_id = ?
+          AND client_invoice_no = ?
+          AND COALESCE(status, 'unpaid') != 'cancelled'
+          AND (? IS NULL OR id != ?)
+        """,
+        (client_id, number, exclude_invoice_id, exclude_invoice_id)
+    ).fetchone()
+
+    if row:
+        raise ValueError(
+            f"رقم فاتورة العميل «{number}» مستخدم سابقاً لهذا العميل "
+            f"في الفاتورة {row[0]}."
+        )
+
+
+def _clean_invoice_payment_method(value):
+    method = str(value or "").strip()
+
+    if method and method not in INVOICE_PAYMENT_METHODS:
+        raise ValueError("طريقة الدفع غير صالحة")
+
+    return method
+
+
+def _clean_payment_lines(payments, total):
+    """
+    يتحقق من دفعات الفاتورة ويرجع الأسطر ذات المبلغ الموجب فقط.
+    كل سطر: {method, amount, reference}. المجموع لا يتجاوز إجمالي الفاتورة.
+    """
+    lines = []
+
+    for payment in payments or []:
+        method = str(payment.get("method") or "").strip()
+
+        try:
+            amount = _money(payment.get("amount") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("المبلغ المدفوع غير صالح") from None
+
+        if amount != amount or amount < 0:
+            raise ValueError("المبلغ المدفوع لا يمكن أن يكون سالباً")
+
+        if amount <= _EPS:
+            continue
+
+        if method != "store_credit" and method not in RECEIPT_PAYMENT_METHODS:
+            label = INVOICE_PAYMENT_METHODS.get(method, method or "؟")
+            raise ValueError(
+                f"«{label}» ليست وسيلة دفع فعلية.\n"
+                "اختر وسيلة الدفع التي سُدِّد بها المبلغ المدفوع."
+            )
+
+        lines.append({
+            "method": method,
+            "amount": amount,
+            "reference": str(payment.get("reference") or "").strip(),
+        })
+
+    paid = _money(sum(line["amount"] for line in lines))
+
+    if paid > _money(total) + _EPS:
+        raise ValueError(
+            f"المبلغ المدفوع ({_fmt(paid)}) أكبر من إجمالي الفاتورة "
+            f"({_fmt(total)})."
+        )
+
+    return lines
+
+
+def _client_credit_sources(conn, client_id):
+    """
+    سندات القبض التي تُشكّل رصيد العميل لدينا (له):
+    دفعات على الحساب بلا فاتورة + ما حُصِّل على فواتير صارت ملغاة.
+    (نفس تعريف «الدفعات غير المطبّقة» في رصيد العميل.)
+    """
+    return conn.execute(
+        """
+        SELECT r.id, r.amount, r.receipt_number, r.date, r.payment_method,
+               COALESCE(r.reference, ''), COALESCE(r.notes, '')
+        FROM receipts r
+        LEFT JOIN invoices i ON i.id = r.invoice_id
+        WHERE r.client_id = ?
+          AND COALESCE(r.status, 'active') = 'active'
+          AND (r.invoice_id IS NULL
+               OR COALESCE(i.status, 'unpaid') = 'cancelled')
+        ORDER BY COALESCE(r.date, ''), r.id
+        """,
+        (client_id,)
+    ).fetchall()
+
+
+def get_client_store_credit(client_id):
+    """رصيد المتجر المتاح للعميل (دفعات مقدّمة ومبالغ مسترجعة محفوظة لدينا)."""
+
+    if not client_id:
+        return 0.0
+
+    conn = connect()
+
+    try:
+        sources = _client_credit_sources(conn, client_id)
+    finally:
+        conn.close()
+
+    return _money(sum(row[1] or 0 for row in sources))
+
+
+def _apply_store_credit(conn, cursor, client_id, invoice_id,
+                        invoice_number, amount):
+    """
+    يسدّد جزءاً من الفاتورة من رصيد العميل المحفوظ، بلا أي حركة نقدية جديدة:
+    السند الذي يكفي بالكامل يُربَط بالفاتورة، والسند الأكبر من المطلوب
+    يُقتطع منه جزء بسند جديد بنفس تاريخه ووسيلته. هكذا ينقص رصيد العميل
+    بقدر ما سُدِّد، دون احتساب المبلغ مرتين في المقبوضات.
+    يرجع أرقام السندات المربوطة بالفاتورة.
+    """
+    need = _money(amount)
+    linked = []
+
+    for rid, ramount, number, rdate, method, reference, rnotes in \
+            _client_credit_sources(conn, client_id):
+
+        if need <= _EPS:
+            break
+
+        ramount = _money(ramount)
+        take = min(ramount, need)
+        suffix = f"رصيد مُطبَّق على الفاتورة {invoice_number}"
+
+        if take >= ramount - _EPS:
+            conn.execute(
+                "UPDATE receipts SET invoice_id = ?, notes = ? WHERE id = ?",
+                (
+                    invoice_id,
+                    f"{rnotes} | {suffix}".strip(" |"),
+                    rid,
+                )
+            )
+            linked.append(rid)
+        else:
+            conn.execute(
+                "UPDATE receipts SET amount = ? WHERE id = ?",
+                (_money(ramount - take), rid)
+            )
+            linked.append(_insert_receipt(
+                cursor, client_id, invoice_id, take, rdate, method,
+                reference, f"مقتطع من السند {number} — {suffix}"
             ))
 
-    return invoice_id
+        need = _money(need - take)
+
+    if need > _EPS:
+        raise ValueError(
+            "رصيد العميل المحفوظ لا يكفي لهذا المبلغ "
+            f"(ينقص {_fmt(need)})."
+        )
+
+    return linked
+
+
+def _insert_receipt(cursor, client_id, invoice_id, amount, date, method,
+                    reference, notes):
+    number = _next_number(cursor, "receipts", "receipt_number", "RC")
+
+    cursor.execute(
+        """
+        INSERT INTO receipts (
+            receipt_number, client_id, invoice_id, amount, date,
+            payment_method, reference, notes, status
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')
+        """,
+        (
+            number, client_id, invoice_id or None, amount, date, method,
+            (reference or "").strip(), (notes or "").strip()
+        )
+    )
+
+    return cursor.lastrowid
+
+
+def _record_invoice_payments(conn, cursor, client_id, invoice_id,
+                             invoice_number, date, lines):
+    """يُصدر سندات القبض لدفعات الفاتورة الجديدة. يرجع أرقام السندات."""
+
+    receipt_ids = []
+
+    for line in lines:
+        if line["method"] == "store_credit":
+            receipt_ids += _apply_store_credit(
+                conn, cursor, client_id, invoice_id, invoice_number,
+                line["amount"]
+            )
+            continue
+
+        receipt_ids.append(_insert_receipt(
+            cursor, client_id, invoice_id, line["amount"], date,
+            line["method"], line["reference"],
+            f"دفعة عند إنشاء الفاتورة {invoice_number}"
+        ))
+
+    return receipt_ids
+
 
 # ======================
 # 📋 جلب الفواتير
@@ -963,7 +1373,10 @@ def get_invoices():
             invoices.total,
             invoices.notes,
             invoices.status,
-            invoices.archived
+            invoices.archived,
+            COALESCE(invoices.client_invoice_no, ''),
+            COALESCE(invoices.payment_method, ''),
+            COALESCE(invoices.payment_details, '')
 
         FROM invoices
 
@@ -990,6 +1403,9 @@ def get_invoices():
         "notes",
         "status",
         "archived",
+        "client_invoice_no",
+        "payment_method",
+        "payment_details",
     )
 
     invoices = [dict(zip(keys, row)) for row in rows]
@@ -1080,7 +1496,13 @@ def delete_invoice(invoice_id):
 
 # ✏️ تعديل فاتورة
 # ======================
-def update_invoice(invoice_id, client_id, items, tax_percent=0, discount_percent=0, notes=""):
+def update_invoice(invoice_id, client_id, items, tax_percent=0,
+                   discount_percent=0, notes="", client_invoice_no=None,
+                   date=None):
+    """
+    يعدّل فاتورة موجودة. client_invoice_no و date اختياريان:
+    None = بلا تغيير. (الدفعات تُدار من سندات القبض لا من هنا.)
+    """
     totals = _calculate_invoice_totals(
         items,
         discount_percent=discount_percent,
@@ -1090,8 +1512,24 @@ def update_invoice(invoice_id, client_id, items, tax_percent=0, discount_percent
     with db_connection() as conn:
         cursor = conn.cursor()
 
+        extra_sql = ""
+        extra_params = []
+
+        if client_invoice_no is not None:
+            client_invoice_no = str(client_invoice_no).strip()
+            _check_client_invoice_no(
+                conn, client_id, client_invoice_no,
+                exclude_invoice_id=invoice_id
+            )
+            extra_sql += ", client_invoice_no=?"
+            extra_params.append(client_invoice_no)
+
+        if date is not None:
+            extra_sql += ", date=?"
+            extra_params.append(_clean_date(date))
+
         cursor.execute(
-            """
+            f"""
             UPDATE invoices
             SET
                 client_id=?,
@@ -1102,6 +1540,7 @@ def update_invoice(invoice_id, client_id, items, tax_percent=0, discount_percent
                 tax_amount=?,
                 total=?,
                 notes=?
+                {extra_sql}
             WHERE id=?
             """,
             (
@@ -1113,6 +1552,7 @@ def update_invoice(invoice_id, client_id, items, tax_percent=0, discount_percent
                 totals["tax_amount"],
                 totals["total"],
                 notes or "",
+                *extra_params,
                 invoice_id
             )
         )
@@ -1122,22 +1562,7 @@ def update_invoice(invoice_id, client_id, items, tax_percent=0, discount_percent
             (invoice_id,)
         )
 
-        for item in items:
-            cursor.execute(
-                """
-                INSERT INTO invoice_items
-                (invoice_id, item_name, description, quantity, price, total)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    invoice_id,
-                    item["name"],
-                    item.get("desc", ""),
-                    item["qty"],
-                    item["price"],
-                    item["total"]
-                )
-            )
+        _insert_invoice_items(cursor, invoice_id, items)
 
         # المجموع قد تغيّر → أعد مطابقة حالة الدفع مع سندات القبض
         _sync_invoice_payment(conn, invoice_id)
@@ -1314,6 +1739,19 @@ def migrate_database():
         _add_column_if_missing(
             cursor, "invoices", "paid_by_receipts", "INTEGER DEFAULT 0"
         )
+        # 0.2.0 — بيانات الفاتورة الموسّعة والدفع والباركود
+        _add_column_if_missing(
+            cursor, "invoices", "client_invoice_no", "TEXT DEFAULT ''"
+        )
+        _add_column_if_missing(
+            cursor, "invoices", "payment_method", "TEXT DEFAULT ''"
+        )
+        _add_column_if_missing(
+            cursor, "invoices", "payment_details", "TEXT DEFAULT ''"
+        )
+        _add_column_if_missing(
+            cursor, "invoice_items", "barcode", "TEXT DEFAULT ''"
+        )
 
         # جداول السندات والمصروفات (0.1.6) — آمنة على القواعد القديمة
         _create_finance_tables(cursor)
@@ -1361,7 +1799,7 @@ VOUCHER_STATUSES = {
     VOUCHER_CANCELLED: "ملغى",
 }
 
-# طرق الدفع
+# طرق الدفع (سندات الصرف والمصروفات والمشتريات)
 PAYMENT_METHODS = {
     "cash": "نقداً",
     "bank": "تحويل بنكي",
@@ -1369,6 +1807,48 @@ PAYMENT_METHODS = {
     "card": "بطاقة",
     "other": "أخرى",
 }
+
+# ----------------------------------------------------------------------
+# 0.2.0 — طرق الدفع في الفواتير (بترتيب ظهورها في شاشة إنشاء الفاتورة)
+# ----------------------------------------------------------------------
+INVOICE_PAYMENT_METHODS = {
+    "cash": "نقداً",
+    "bank": "تحويل بنكي",
+    "wallet": "محفظة",
+    "card": "بطاقة",
+    "cheque": "شيك",
+    "crypto": "عملة رقمية (محافظ العملات الرقمية)",
+    "credit": "آجل",
+    "installment": "التقسيط",
+    "points": "النقاط والمكافآت",
+    "voucher": "القسائم والهدايا",
+    "store_credit": "رصيد المتجر",
+    "cod": "الدفع عند الاستلام",
+    "direct_debit": "الخصم المباشر",
+    "barter": "المقايضة والتسوية",
+    "mixed": "الدفع المختلط",
+    "gateway": "بوابات الدفع",
+    "other": "أخرى",
+}
+
+# خيارات لا تُحصَّل فوراً: يبقى المتبقي على حساب العميل، وما يُدفع منها
+# (دفعة مقدّمة مثلاً) يُسجَّل بإحدى وسائل الدفع الفعلية.
+DEFERRED_METHODS = ("credit", "installment", "cod", "direct_debit")
+
+# وسائل الدفع الفعلية التي يُصدَر بها سند قبض
+RECEIPT_PAYMENT_METHODS = {
+    code: INVOICE_PAYMENT_METHODS[code]
+    for code in (
+        "cash", "bank", "wallet", "card", "cheque", "crypto",
+        "points", "voucher", "barter", "gateway", "other",
+    )
+}
+
+# تسويات لا يدخل بها مال حقيقي: تُسدِّد الفاتورة ولا تدخل «صافي النقدية»
+NON_CASH_METHODS = ("points", "voucher", "barter")
+
+# كل الرموز المعروفة (للعرض والتحقق)
+ALL_PAYMENT_METHODS = {**INVOICE_PAYMENT_METHODS, **PAYMENT_METHODS}
 
 # حالة تسديد المصروف (تُحسب من سندات الصرف المرتبطة)
 EXPENSE_UNPAID = "unpaid"
@@ -1403,7 +1883,7 @@ def voucher_status_label(status):
 
 
 def payment_method_label(code):
-    return PAYMENT_METHODS.get(code, PAYMENT_METHODS["other"])
+    return ALL_PAYMENT_METHODS.get(code, PAYMENT_METHODS["other"])
 
 
 def expense_pay_status_label(status):
@@ -1445,7 +1925,7 @@ def _clean_amount(value, field="المبلغ"):
 def _clean_method(value):
     method = value or "cash"
 
-    if method not in PAYMENT_METHODS:
+    if method not in ALL_PAYMENT_METHODS:
         raise ValueError("طريقة الدفع غير صالحة")
 
     return method
@@ -1623,9 +2103,15 @@ def _create_purchase_tables(cursor):
         name TEXT NOT NULL,
         description TEXT DEFAULT '',
         last_price REAL DEFAULT 0,
+        sale_price REAL DEFAULT 0,
         updated_at TEXT DEFAULT ''
     )
     """)
+
+    # 0.2.0: آخر سعر بيع للصنف (يُستعمل عند مسح الباركود في الفواتير)
+    _add_column_if_missing(
+        cursor, "products", "sale_price", "REAL DEFAULT 0"
+    )
 
     # قواعد 0.1.8 وما قبلها (وقواعد 0.1.9 الأولى): عمود الباركود في أصناف الأمر
     _add_column_if_missing(
@@ -2924,7 +3410,9 @@ def get_finance_summary(start=None, end=None):
       payments       المدفوعات (سندات الصرف الفعّالة)
       other_payments مدفوعات غير مرتبطة بمصروف
       net_profit     صافي الربح = المبيعات − المصروفات − المشتريات
-      net_cash       صافي النقدية = المقبوضات − المدفوعات
+      net_cash       صافي النقدية = المقبوضات النقدية − المدفوعات
+                     (تُستثنى تسويات النقاط والقسائم والمقايضة)
+      non_cash_receipts  مقبوضات بلا نقد فعلي (نقاط/قسائم/مقايضة)
       receivables    ذمم العملاء المستحقة (كل الفترات)
       payables       مصروفات مستحقة لم تُسدَّد (كل الفترات)
     """
@@ -2956,6 +3444,16 @@ def get_finance_summary(start=None, end=None):
             conn,
             "SELECT COUNT(*) FROM receipts "
             "WHERE COALESCE(status, 'active') = 'active'" + sql,
+            params
+        ))
+
+        # تسويات بلا نقد فعلي (نقاط/قسائم/مقايضة): تُسدِّد الفاتورة
+        # لكنها لا تدخل صافي النقدية
+        non_cash_receipts = _money(_scalar(
+            conn,
+            "SELECT SUM(amount) FROM receipts "
+            "WHERE COALESCE(status, 'active') = 'active' "
+            "AND payment_method IN ('points', 'voucher', 'barter')" + sql,
             params
         ))
 
@@ -3056,6 +3554,7 @@ def get_finance_summary(start=None, end=None):
         "invoices_count": invoices_count,
         "receipts": receipts,
         "receipts_count": receipts_count,
+        "non_cash_receipts": non_cash_receipts,
         "expenses": expenses,
         "expenses_count": expenses_count,
         "purchases": purchases,
@@ -3064,7 +3563,7 @@ def get_finance_summary(start=None, end=None):
         "payments_count": payments_count,
         "other_payments": other_payments,
         "net_profit": _money(sales - expenses - purchases),
-        "net_cash": _money(receipts - payments),
+        "net_cash": _money(receipts - non_cash_receipts - payments),
         "receivables": _money(receivables),
         "receivables_count": receivables_count,
         "payables": _money(payables),

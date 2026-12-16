@@ -568,7 +568,8 @@ def _plain_table_style(extra=None):
     return TableStyle(base + (extra or []))
 
 
-def _info_section(invoice_number, client, invoice_date, status):
+def _info_section(invoice_number, client, invoice_date, status,
+                  client_invoice_no=""):
     """صندوقان: بيانات العميل (يمين) وبيانات الفاتورة (يسار)."""
     box_w = (CONTENT_W - 14) / 2
 
@@ -610,6 +611,13 @@ def _info_section(invoice_number, client, invoice_date, status):
             Paragraph(fix_arabic("تاريخ الإصدار"), ST_LABEL),
         ],
     ]
+    if client_invoice_no:
+        rows.insert(1, [
+            Paragraph(escape(fix_arabic(str(client_invoice_no))),
+                      _style("v_client_no", 10.5, bold=True, align=0)),
+            Paragraph(fix_arabic("رقم فاتورة العميل"), ST_LABEL),
+        ])
+
     if status:
         rows.append([
             Paragraph(
@@ -845,6 +853,7 @@ def _build_invoice_pdf(
     total,
     notes,
     status,
+    client_invoice_no="",
 ):
     invoice_date = invoice_date or datetime.now().strftime("%Y-%m-%d")
     client = client or "غير محدد"
@@ -899,7 +908,8 @@ def _build_invoice_pdf(
 
     # ---- المحتوى ----
     elements = [
-        _info_section(invoice_number, client, invoice_date, status),
+        _info_section(invoice_number, client, invoice_date, status,
+                      client_invoice_no),
         Spacer(1, 16),
         _items_table(items),
         Spacer(1, 16),
@@ -938,7 +948,8 @@ def generate_pdf(
         tax_amount=0,
         total=0,
         notes="",
-        status=None
+        status=None,
+        client_invoice_no=""
     ):
     """فاتورة محفوظة → invoice_<id>.pdf (items: صفوف (name, desc, qty, price, total))."""
     file_name = f"invoice_{invoice_id}.pdf"
@@ -957,10 +968,13 @@ def generate_pdf(
         total,
         notes or "",
         status,
+        client_invoice_no,
     )
 
 
-def generate_temp_pdf(client_name, items, summary=None, notes=""):
+def generate_temp_pdf(client_name, items, summary=None, notes="",
+                      invoice_number="مسودة", invoice_date=None,
+                      client_invoice_no=""):
     """
     معاينة/طباعة فاتورة غير محفوظة بنفس التصميم النهائي.
     items: قواميس {name, desc, qty, price, total} كما في صفحة الإنشاء.
@@ -983,10 +997,10 @@ def generate_temp_pdf(client_name, items, summary=None, notes=""):
 
     return _build_invoice_pdf(
         pdf_path,
-        "مسودة",
+        invoice_number or "مسودة",
         rows,
         client_name,
-        datetime.now().strftime("%Y-%m-%d"),
+        invoice_date or datetime.now().strftime("%Y-%m-%d"),
         summary.get("subtotal", 0),
         summary.get("discount_percent", 0),
         summary.get("discount_amount", 0),
@@ -995,4 +1009,5 @@ def generate_temp_pdf(client_name, items, summary=None, notes=""):
         summary.get("total", 0),
         notes,
         None,
+        client_invoice_no,
     )

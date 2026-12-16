@@ -5,7 +5,7 @@ from datetime import date
 from tkinter import messagebox
 
 from database import (
-    PAYMENT_METHODS,
+    RECEIPT_PAYMENT_METHODS,
     VOUCHER_ACTIVE,
     VOUCHER_CANCELLED,
     add_receipt,
@@ -30,7 +30,10 @@ from ui.components.pdf_preview import PDFPreviewWindow
 from voucher_pdf import generate_receipt_pdf
 
 NO_INVOICE = "— دفعة على الحساب (بدون فاتورة) —"
-_METHOD_BY_LABEL = {label: code for code, label in PAYMENT_METHODS.items()}
+# وسائل الدفع الفعلية للسندات (تشمل المحفظة والعملة الرقمية والبوابات ...)
+_METHOD_BY_LABEL = {
+    label: code for code, label in RECEIPT_PAYMENT_METHODS.items()
+}
 
 
 # =====================================================
@@ -88,7 +91,7 @@ class ReceiptDialog(FormDialog):
             initial=receipt["date"] if receipt else date.today().isoformat(),
         )
         self.add_menu(
-            "method", "طريقة الدفع", list(PAYMENT_METHODS.values()),
+            "method", "طريقة الدفع", list(RECEIPT_PAYMENT_METHODS.values()),
             initial=payment_method_label(receipt["payment_method"])
             if receipt else None,
         )

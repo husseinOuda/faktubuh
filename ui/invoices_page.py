@@ -5,7 +5,7 @@ import math
 import customtkinter as ctk
 import tkinter as tk
 from tkinter import messagebox, ttk
-from datetime import date
+from datetime import date, datetime
 
 from pdf_generator import (
     generate_pdf,
@@ -13,15 +13,21 @@ from pdf_generator import (
 )
 
 from database import (
+    INVOICE_PAYMENT_METHODS,
     get_client,
     get_clients,
     get_clients_full,
     save_invoice,
+    save_invoice_full,
     get_invoices,
     delete_invoice,
     get_invoice_by_id,
     get_invoice_items,
+    get_invoice_items_full,
     get_invoice_info,
+    get_product_for_sale,
+    next_client_invoice_number,
+    preview_invoice_number,
     add_client,
     update_invoice
 )
@@ -29,7 +35,9 @@ from database import (
 from theme import ENTRY_STYLE, PRIMARY_BTN, BRAND_NAVY, BRAND_LIGHT, TABLE_GRID
 
 from ui.components.client_dialogs import ClientFormDialog
+from ui.components.barcode_dialog import open_barcode_scanner
 from ui.components.client_picker import ClientPicker
+from ui.components.invoice_payment_dialog import InvoicePaymentDialog
 from ui.components.pdf_preview import PDFPreviewWindow
 from ui.components.tables import (
     STYLE_NAME,
@@ -46,6 +54,13 @@ from ui.components.invoice_utils import (
     parse_number,
     round_money
 )
+
+PAYMENT_PLACEHOLDER = "اختر طريقة الدفع..."
+_PAYMENT_CODE_BY_LABEL = {
+    label: code for code, label in INVOICE_PAYMENT_METHODS.items()
+}
+_EPS = 0.005
+
 
 class InvoicesPage(ctk.CTkFrame):
     def __init__(self, parent, app):
@@ -65,6 +80,13 @@ class InvoicesPage(ctk.CTkFrame):
 
         self.tax_percent_var = ctk.StringVar(value="0")
         self.discount_percent_var = ctk.StringVar(value="0")
+
+        # الدفع والباركود (0.2.0)
+        self.payment_state = None          # آخر دفع اعتُمد من نافذة الدفع
+        self._payment_client_id = None     # العميل وقت اعتماد الدفع
+        self.edit_collected = 0.0          # المحصّل على الفاتورة عند التعديل
+        self.pending_barcode = ""          # باركود جديد بانتظار اسم الصنف
+        self.payment_method_var = ctk.StringVar(value=PAYMENT_PLACEHOLDER)
 
         # محرر الخلية داخل جدول الأصناف
         self._cell_editor = None
@@ -88,7 +110,7 @@ class InvoicesPage(ctk.CTkFrame):
 
         ctk.CTkLabel(
             header,
-            text="إنشاء الفواتير للعملاء بسهولة",
+            text="بيانات الفاتورة، الأصناف (بالباركود أو يدوياً)، الخصم والضريبة، وطريقة الدفع",
             font=("Cairo", 14),
             text_color="#6b7280"
         ).pack(anchor="w")
@@ -177,6 +199,57 @@ class InvoicesPage(ctk.CTkFrame):
             **PRIMARY_BTN
         ).pack(pady=5)
 
+        # ======================
+        # بيانات الفاتورة (رقم الأمر، رقم فاتورة العميل، التاريخ)
+        # ======================
+        info_frame = ctk.CTkFrame(left_panel)
+        info_frame.pack(fill="x", padx=10, pady=(0, 10))
+        info_frame.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            info_frame,
+            text="📄 بيانات الفاتورة",
+            font=("Cairo", 14, "bold")
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=(8, 2))
+
+        self.invoice_number_label = ctk.CTkLabel(
+            info_frame,
+            text="",
+            font=("Cairo", 13, "bold"),
+            text_color=BRAND_NAVY
+        )
+        self.invoice_number_label.grid(
+            row=1, column=0, sticky="w", padx=10, pady=2
+        )
+
+        ctk.CTkLabel(
+            info_frame,
+            text="رقم فاتورة العميل",
+            font=("Cairo", 12),
+            text_color="#374151"
+        ).grid(row=2, column=0, sticky="w", padx=10, pady=(6, 0))
+
+        self.client_invoice_no_entry = ctk.CTkEntry(
+            info_frame,
+            placeholder_text="رقم فاتورة العميل",
+            **ENTRY_STYLE
+        )
+        self.client_invoice_no_entry.grid(
+            row=3, column=0, sticky="ew", padx=10, pady=(0, 4)
+        )
+
+        ctk.CTkLabel(
+            info_frame,
+            text="التاريخ (YYYY-MM-DD)",
+            font=("Cairo", 12),
+            text_color="#374151"
+        ).grid(row=4, column=0, sticky="w", padx=10, pady=(6, 0))
+
+        self.date_entry = ctk.CTkEntry(info_frame, **ENTRY_STYLE)
+        self.date_entry.grid(
+            row=5, column=0, sticky="ew", padx=10, pady=(0, 10)
+        )
+
         # =========================
         # TREEVIEW STYLE
         # =========================
@@ -212,6 +285,42 @@ class InvoicesPage(ctk.CTkFrame):
 
         form_frame.grid_columnconfigure(0, weight=1)
         form_frame.grid_columnconfigure(1, weight=1)
+
+        # الباركود: اكتب/امسح الرقم ثم Enter (قارئ USB) أو استخدم الكاميرا
+        self.barcode_entry = ctk.CTkEntry(
+            form_frame,
+            placeholder_text="🔎 الباركود (قارئ USB ثم Enter)",
+            **ENTRY_STYLE
+        )
+        self.barcode_entry.grid(
+            row=0, column=0, padx=5, pady=5, sticky="ew"
+        )
+        self.barcode_entry.bind("<Return>", self._on_barcode_enter)
+        self.barcode_entry.bind("<KP_Enter>", self._on_barcode_enter)
+
+        ctk.CTkButton(
+            form_frame,
+            text="📷 مسح بالكاميرا",
+            command=self.scan_with_camera,
+            fg_color="#f3f4f6",
+            hover_color="#e5e7eb",
+            height=45,
+            corner_radius=10,
+            font=("Cairo", 14, "bold"),
+            text_color="#111827"
+        ).grid(row=0, column=1, padx=5, pady=5, sticky="ew")
+
+        self.scan_status = ctk.CTkLabel(
+            form_frame,
+            text="",
+            font=("Cairo", 12, "bold"),
+            text_color="#0f2a5c",
+            wraplength=300,
+            justify="right"
+        )
+        self.scan_status.grid(
+            row=1, column=0, columnspan=2, padx=8, pady=(0, 2), sticky="ew"
+        )
 
         # ======================
         # الخصم والضريبة والملاحظات
@@ -294,6 +403,91 @@ class InvoicesPage(ctk.CTkFrame):
         )
 
         # ======================
+        # الدفع
+        # ======================
+        payment_frame = ctk.CTkFrame(left_panel)
+        payment_frame.pack(fill="x", padx=10, pady=(0, 14))
+        payment_frame.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            payment_frame,
+            text="💸 الدفع",
+            font=("Cairo", 15, "bold")
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=(10, 4))
+
+        # --- وضع الإنشاء: قائمة الطرق + ملخص الدفع + أزرار ---
+        self.payment_menu = ctk.CTkOptionMenu(
+            payment_frame,
+            values=list(INVOICE_PAYMENT_METHODS.values()),
+            variable=self.payment_method_var,
+            command=self.on_payment_method_selected,
+            height=40,
+            font=("Cairo", 13),
+            dropdown_font=("Cairo", 13)
+        )
+        self.payment_menu.grid(
+            row=1, column=0, sticky="ew", padx=10, pady=5
+        )
+
+        self.payment_summary_label = ctk.CTkLabel(
+            payment_frame,
+            text="",
+            font=("Cairo", 12, "bold"),
+            text_color="#6b7280",
+            wraplength=300,
+            justify="right"
+        )
+        self.payment_summary_label.grid(
+            row=2, column=0, sticky="ew", padx=10, pady=(0, 4)
+        )
+
+        self.payment_buttons = ctk.CTkFrame(
+            payment_frame, fg_color="transparent"
+        )
+        self.payment_buttons.grid(
+            row=3, column=0, sticky="ew", padx=10, pady=(0, 10)
+        )
+        self.payment_buttons.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkButton(
+            self.payment_buttons,
+            text="✏ تعديل الدفع",
+            command=self.reopen_payment_dialog,
+            fg_color="#f3f4f6",
+            hover_color="#e5e7eb",
+            height=36,
+            corner_radius=8,
+            font=("Cairo", 13, "bold"),
+            text_color="#111827"
+        ).grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        ctk.CTkButton(
+            self.payment_buttons,
+            text="✖ مسح الدفع",
+            command=self.clear_payment,
+            fg_color="#fee2e2",
+            hover_color="#fecaca",
+            height=36,
+            corner_radius=8,
+            font=("Cairo", 13, "bold"),
+            text_color="#b91c1c"
+        ).grid(row=0, column=1, padx=(4, 0), sticky="ew")
+
+        # --- وضع التعديل: عرض المحصّل فقط ---
+        self.payment_edit_label = ctk.CTkLabel(
+            payment_frame,
+            text="",
+            font=("Cairo", 12),
+            text_color="#374151",
+            wraplength=300,
+            justify="right"
+        )
+        self.payment_edit_label.grid(
+            row=4, column=0, sticky="ew", padx=10, pady=(0, 10)
+        )
+        self.payment_edit_label.grid_remove()
+
+        # ======================
         # إدخال صنف
         # ======================
         self.item_name = ctk.CTkEntry(
@@ -302,7 +496,7 @@ class InvoicesPage(ctk.CTkFrame):
             **ENTRY_STYLE
         )
         self.item_name.grid(
-            row=0,
+            row=2,
             column=0,
             padx=5,
             pady=5,
@@ -315,7 +509,7 @@ class InvoicesPage(ctk.CTkFrame):
             **ENTRY_STYLE
         )
         self.item_desc.grid(
-            row=0,
+            row=2,
             column=1,
             padx=5,
             pady=5,
@@ -328,7 +522,7 @@ class InvoicesPage(ctk.CTkFrame):
             **ENTRY_STYLE
         )
         self.qty.grid(
-            row=1,
+            row=3,
             column=0,
             padx=5,
             pady=5,
@@ -341,7 +535,7 @@ class InvoicesPage(ctk.CTkFrame):
             **ENTRY_STYLE
         )
         self.price.grid(
-            row=1,
+            row=3,
             column=1,
             padx=5,
             pady=5,
@@ -367,7 +561,7 @@ class InvoicesPage(ctk.CTkFrame):
             command=self.add_item,
             **PRIMARY_BTN
         ).grid(
-            row=2,
+            row=4,
             column=0,
             columnspan=2,
             pady=15
@@ -451,7 +645,7 @@ class InvoicesPage(ctk.CTkFrame):
             pady=(5, 10)
         )
 
-        for column in range(4):
+        for column in range(6):
             totals_frame.grid_columnconfigure(
                 column,
                 weight=1
@@ -513,6 +707,36 @@ class InvoicesPage(ctk.CTkFrame):
             pady=5,
             sticky="ew"
         )
+
+        self.paid_label = ctk.CTkLabel(
+            totals_frame,
+            text="المدفوع: 0.00 ₪",
+            font=("Cairo", 13, "bold"),
+            text_color="#15803d",
+            justify="right"
+        )
+        self.paid_label.grid(
+            row=0,
+            column=4,
+            padx=5,
+            pady=5,
+            sticky="ew"
+        )
+
+        self.remaining_label = ctk.CTkLabel(
+            totals_frame,
+            text="المتبقي: 0.00 ₪",
+            font=("Cairo", 16, "bold"),
+            text_color="#b91c1c",
+            justify="right"
+        )
+        self.remaining_label.grid(
+            row=0,
+            column=5,
+            padx=5,
+            pady=5,
+            sticky="ew"
+        )
         
         # حاوية الجدول مع Scrollbar
         items_container = ctk.CTkFrame(right_panel)
@@ -531,15 +755,16 @@ class InvoicesPage(ctk.CTkFrame):
             style=STYLE_NAME,
             columns=(
                 "name",
+                "barcode",
                 "desc",
                 "qty",
                 "price",
                 "total",
                 "no"
             ),
-            # ترتيب عربي: # ثم الصنف ثم الوصف ... وأخيراً الإجمالي (من اليمين)
+            # ترتيب عربي: # ثم الصنف ثم الباركود ... وأخيراً الإجمالي (من اليمين)
             displaycolumns=rtl_columns(
-                "no", "name", "desc", "qty", "price", "total"
+                "no", "name", "barcode", "desc", "qty", "price", "total"
             ),
             show="headings",
             height=10,
@@ -576,8 +801,9 @@ class InvoicesPage(ctk.CTkFrame):
         column_setup = (
             # id,     العنوان,      العرض, المحاذاة, stretch
             ("no",    "#",          50,  "center", False),
-            ("name",  "الصنف",      190, "e",      True),
-            ("desc",  "الوصف",      230, "e",      True),
+            ("name",  "الصنف",      170, "e",      True),
+            ("barcode", "الباركود",  115, "center", False),
+            ("desc",  "الوصف",      190, "e",      True),
             ("qty",   "الكمية",      85, "center", False),
             ("price", "السعر",      110, "e",      False),
             ("total", "الإجمالي",   130, "e",      False),
@@ -731,6 +957,9 @@ class InvoicesPage(ctk.CTkFrame):
         # زر إلغاء التعديل مخفي افتراضياً
         self.cancel_edit_btn.pack_forget()
 
+        self._reset_info_card()
+        self._apply_payment_mode()
+
         self.after_idle(self.refresh_invoice_summary)
 
     # ======================
@@ -797,7 +1026,10 @@ class InvoicesPage(ctk.CTkFrame):
                 "desc": desc,
                 "qty": qty,
                 "price": price,
-                "total": total
+                "total": total,
+                "barcode": (
+                    self.pending_barcode or self.barcode_entry.get().strip()
+                )
             })
 
             self.clear_inputs()
@@ -828,6 +1060,7 @@ class InvoicesPage(ctk.CTkFrame):
                 iid=str(index),
                 values=(
                     item["name"],
+                    item.get("barcode", ""),
                     item["desc"],
                     format_money(item["qty"], symbol=False),
                     format_money(item["price"], symbol=False),
@@ -914,6 +1147,8 @@ class InvoicesPage(ctk.CTkFrame):
             update_label("discount_label", "الخصم: —")
             update_label("tax_label", "الضريبة: —")
             update_label("total_label", "الإجمالي: —")
+            update_label("paid_label", "المدفوع: —")
+            update_label("remaining_label", "المتبقي: —")
             return
 
         update_label(
@@ -936,6 +1171,14 @@ class InvoicesPage(ctk.CTkFrame):
             f"الإجمالي: {format_money(summary['total'])}"
         )
 
+        paid = self._current_paid()
+        remaining = max(round_money(summary["total"] - paid), 0.0)
+
+        update_label("paid_label", f"المدفوع: {format_money(paid)}")
+        update_label("remaining_label", f"المتبقي: {format_money(remaining)}")
+
+        self._refresh_payment_summary(summary["total"], paid)
+
 
     # ======================
     # تفريغ الخصم والضريبة والملاحظات.
@@ -953,8 +1196,8 @@ class InvoicesPage(ctk.CTkFrame):
     # تعديل الأصناف داخل الجدول (Inline Edit)
     # ======================
     # الأعمدة القابلة للتعديل بالترتيب (الإجمالي يُحسب تلقائياً)
-    EDITABLE_COLUMNS = ("name", "desc", "qty", "price")
-    ALL_COLUMNS = ("name", "desc", "qty", "price", "total")
+    EDITABLE_COLUMNS = ("name", "barcode", "desc", "qty", "price")
+    ALL_COLUMNS = ("name", "barcode", "desc", "qty", "price", "total")
 
     def on_item_double_click(self, event):
         """نقر مزدوج على خلية → فتح محرر فوقها."""
@@ -1087,7 +1330,7 @@ class InvoicesPage(ctk.CTkFrame):
                 return None, "اسم الصنف لا يمكن أن يكون فارغاً"
             return text, None
 
-        if column == "desc":
+        if column in ("desc", "barcode"):
             return text, None
 
         if column == "qty":
@@ -1236,32 +1479,334 @@ class InvoicesPage(ctk.CTkFrame):
         return "break"
     
     # ======================
+    # بيانات الفاتورة (رقم الأمر · رقم فاتورة العميل · التاريخ)
+    # ======================
+    def _reset_info_card(self):
+        """وضع الإنشاء: رقم الأمر القادم، رقم فاتورة العميل المقترح، تاريخ اليوم."""
+
+        self.invoice_number_label.configure(
+            text=f"رقم أمر الفاتورة:  {preview_invoice_number()}  (تلقائي)"
+        )
+
+        self.client_invoice_no_entry.delete(0, "end")
+        self.client_invoice_no_entry.insert(0, next_client_invoice_number())
+
+        self.date_entry.delete(0, "end")
+        self.date_entry.insert(0, date.today().isoformat())
+
+    def _read_date(self):
+        text = self.date_entry.get().strip()
+
+        try:
+            datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            raise ValueError(
+                "صيغة التاريخ غير صحيحة. استخدم YYYY-MM-DD مثل 2026-10-29"
+            ) from None
+
+        return text
+
+    # ======================
+    # الباركود
+    # ======================
+    def _set_scan_status(self, text, ok=True):
+        self.scan_status.configure(
+            text=text,
+            text_color="#15803d" if ok else "#b91c1c"
+        )
+
+    def _on_barcode_enter(self, _event=None):
+        code = self.barcode_entry.get().strip()
+        self.barcode_entry.delete(0, "end")
+
+        if code:
+            self.handle_barcode(code)
+
+        return "break"
+
+    def scan_with_camera(self):
+        open_barcode_scanner(self, self.handle_barcode, continuous=True)
+
+    def handle_barcode(self, code):
+        """
+        يعالج باركوداً (من القارئ أو الكاميرا) ويرجع رسالة الحالة:
+          - صنف موجود في الفاتورة       → كميته + 1
+          - صنف معروف وله سعر بيع سابق → يُضاف بكمية 1 وآخر سعر بيع
+          - صنف معروف بلا سعر بيع      → يُعبَّأ اسمه ويُطلب سعر البيع
+          - باركود جديد                  → تُدخل اسم الصنف وسعره ثم «إضافة صنف»
+        """
+        code = str(code or "").strip()
+
+        if not code:
+            return ""
+
+        for item in self.items:
+            if item.get("barcode") == code:
+                item["qty"] = float(item["qty"]) + 1
+                item["total"] = round_money(item["qty"] * item["price"])
+                self.refresh_items()
+
+                message = (
+                    f"✔ {item['name']} — الكمية "
+                    f"{format_money(item['qty'], symbol=False)}"
+                )
+                self._set_scan_status(message)
+                return message
+
+        product = get_product_for_sale(code)
+
+        if product and float(product["sale_price"] or 0) > 0:
+            price = float(product["sale_price"])
+
+            self.items.append({
+                "name": product["name"],
+                "desc": product["desc"],
+                "qty": 1.0,
+                "price": price,
+                "total": round_money(price),
+                "barcode": code,
+            })
+            self.refresh_items()
+
+            message = f"✔ أُضيف: {product['name']} — {format_money(price)}"
+            self._set_scan_status(message)
+            return message
+
+        # باركود يحتاج إكمال البيانات (سعر البيع و/أو الاسم)
+        self.pending_barcode = code
+        self.barcode_entry.delete(0, "end")
+        self.barcode_entry.insert(0, code)
+
+        if product:
+            self.item_name.delete(0, "end")
+            self.item_name.insert(0, product["name"])
+            self.item_desc.delete(0, "end")
+            self.item_desc.insert(0, product["desc"])
+
+            if not self.qty.get().strip():
+                self.qty.insert(0, "1")
+
+            self.price.focus_set()
+
+            message = f"🏷 {product['name']} — أدخل سعر البيع ثم «إضافة صنف»"
+
+            if float(product["purchase_price"] or 0) > 0:
+                message += (
+                    f"  (آخر سعر شراء: "
+                    f"{format_money(product['purchase_price'])})"
+                )
+
+            self._set_scan_status(message)
+            return message
+
+        self.item_name.focus_set()
+
+        message = f"🆕 باركود جديد {code} — أدخل اسم الصنف وسعره ثم «إضافة صنف»"
+        self._set_scan_status(message)
+        return message
+
+    # ======================
+    # الدفع
+    # ======================
+    def _apply_payment_mode(self):
+        """وضع الإنشاء: قائمة الدفع. وضع التعديل: عرض المحصّل فقط."""
+
+        if self.edit_mode:
+            self.payment_menu.grid_remove()
+            self.payment_summary_label.grid_remove()
+            self.payment_buttons.grid_remove()
+
+            self.payment_edit_label.configure(
+                text=(
+                    f"المدفوع حتى الآن:  {format_money(self.edit_collected)}\n"
+                    "لتسجيل دفعة جديدة استخدم «سند قبض» من قائمة "
+                    "الفواتير المحفوظة."
+                )
+            )
+            self.payment_edit_label.grid()
+        else:
+            self.payment_edit_label.grid_remove()
+            self.payment_menu.grid()
+            self.payment_summary_label.grid()
+            self.payment_buttons.grid()
+
+    def _current_paid(self):
+        if self.edit_mode:
+            return round_money(self.edit_collected or 0)
+
+        if self.payment_state:
+            return round_money(self.payment_state.get("paid") or 0)
+
+        return 0.0
+
+    def _restore_payment_menu(self):
+        if self.payment_state:
+            self.payment_method_var.set(
+                INVOICE_PAYMENT_METHODS.get(
+                    self.payment_state["method"], PAYMENT_PLACEHOLDER
+                )
+            )
+        else:
+            self.payment_method_var.set(PAYMENT_PLACEHOLDER)
+
+    def _refresh_payment_summary(self, total, paid):
+        if self.edit_mode or not hasattr(self, "payment_summary_label"):
+            return
+
+        state = self.payment_state
+
+        if not state:
+            self.payment_summary_label.configure(
+                text="لم تُحدَّد طريقة دفع — يُسجَّل كامل المبلغ "
+                     "على حساب العميل.",
+                text_color="#6b7280"
+            )
+            return
+
+        remaining = round_money(total - paid)
+
+        if remaining < -_EPS:
+            self.payment_summary_label.configure(
+                text=f"⚠ المبلغ المدفوع ({format_money(paid)}) أكبر من "
+                     "إجمالي الفاتورة — عدّل الدفع أو امسحه.",
+                text_color="#b91c1c"
+            )
+            return
+
+        label = INVOICE_PAYMENT_METHODS.get(state["method"], state["method"])
+        text = (
+            f"{label}\nالمدفوع: {format_money(paid)}   •   "
+            f"المتبقي على حساب العميل: {format_money(max(remaining, 0))}"
+        )
+
+        if state.get("details"):
+            text += f"\n{state['details']}"
+
+        self.payment_summary_label.configure(
+            text=text,
+            text_color="#15803d" if remaining <= _EPS else "#b45309"
+        )
+
+    def on_payment_method_selected(self, label):
+        """اختيار طريقة من القائمة يفتح نافذة الدفع (المبلغ المدفوع والمتبقي)."""
+
+        code = _PAYMENT_CODE_BY_LABEL.get(label)
+
+        if not code or self.edit_mode:
+            self._restore_payment_menu()
+            return
+
+        self._open_payment_dialog(code)
+
+    def reopen_payment_dialog(self):
+        if not self.payment_state:
+            messagebox.showinfo(
+                "الدفع", "اختر طريقة الدفع من القائمة أولاً"
+            )
+            return
+
+        self._open_payment_dialog(self.payment_state["method"])
+
+    def _open_payment_dialog(self, code):
+        if not self.items:
+            messagebox.showwarning(
+                "تنبيه", "أضف أصنافاً للفاتورة أولاً ليُحسب المتبقي"
+            )
+            self._restore_payment_menu()
+            return
+
+        summary = self.get_invoice_summary(show_errors=True)
+
+        if summary is None:
+            self._restore_payment_menu()
+            return
+
+        client_id = self.client_picker.client_id()
+
+        if code == "store_credit" and not client_id:
+            messagebox.showwarning(
+                "تنبيه", "اختر العميل أولاً لاستخدام رصيده المحفوظ"
+            )
+            self._restore_payment_menu()
+            return
+
+        InvoicePaymentDialog(
+            self,
+            code,
+            summary["total"],
+            client_id=client_id,
+            initial=self.payment_state,
+            on_done=self._payment_done,
+            on_cancel=self._restore_payment_menu,
+        )
+
+    def _payment_done(self, state):
+        self.payment_state = state
+        self._payment_client_id = self.client_picker.client_id()
+        self._restore_payment_menu()
+        self.refresh_invoice_summary()
+
+    def clear_payment(self):
+        self.payment_state = None
+        self._payment_client_id = None
+        self.payment_method_var.set(PAYMENT_PLACEHOLDER)
+        self.refresh_invoice_summary()
+
+    def _drop_stale_store_credit(self):
+        """رصيد المتجر يخص عميلاً بعينه: عند تغيير العميل يُمسح هذا الدفع."""
+
+        state = self.payment_state
+
+        if not state or self.edit_mode:
+            return
+
+        uses_credit = any(
+            line["method"] == "store_credit" for line in state["lines"]
+        )
+
+        if uses_credit and self.client_picker.client_id() != \
+                self._payment_client_id:
+            self.clear_payment()
+
+    # ======================
     # معاينة الفاتورة
     # ======================
-    def preview_invoice(self):
+    def _temp_pdf(self):
+        """PDF مؤقت بنفس التصميم النهائي، أو None عند نقص البيانات."""
 
         if not self.items:
             messagebox.showwarning(
                 "تنبيه",
                 "لا توجد أصناف للمعاينة"
             )
-            return
+            return None
 
         summary = self.get_invoice_summary(show_errors=True)
 
         if summary is None:
-            return
+            return None
 
-        # معاينة الفاتورة بنفس تصميم PDF النهائي
-        pdf_path = generate_temp_pdf(
+        try:
+            invoice_date = self._read_date()
+        except ValueError as error:
+            messagebox.showerror("خطأ", str(error))
+            return None
+
+        return generate_temp_pdf(
             self.client_var.get(),
             self.items,
-            summary
+            summary,
+            invoice_date=invoice_date,
+            client_invoice_no=self.client_invoice_no_entry.get().strip()
         )
 
-        PDFPreviewWindow(self, pdf_path)
+    def preview_invoice(self):
 
-    
+        pdf_path = self._temp_pdf()
+
+        if pdf_path:
+            PDFPreviewWindow(self, pdf_path)
+
     # ======================
     # حفظ فاتورة جديدة أو تحديث فاتورة
     # ======================
@@ -1274,7 +1819,6 @@ class InvoicesPage(ctk.CTkFrame):
             )
             return
 
-        client_name = self.client_var.get().strip()
         client_id = self.client_picker.client_id()
 
         if not client_id:
@@ -1290,6 +1834,24 @@ class InvoicesPage(ctk.CTkFrame):
             return
 
         try:
+            invoice_date = self._read_date()
+        except ValueError as error:
+            messagebox.showerror("خطأ", str(error))
+            return
+
+        client_invoice_no = self.client_invoice_no_entry.get().strip()
+        state = None if self.edit_invoice_id is not None else self.payment_state
+
+        if state and state["paid"] > summary["total"] + _EPS:
+            messagebox.showerror(
+                "خطأ",
+                f"المبلغ المدفوع ({format_money(state['paid'])}) أكبر من "
+                f"إجمالي الفاتورة ({format_money(summary['total'])}).\n"
+                "عدّل الدفع أو امسحه."
+            )
+            return
+
+        try:
             # تعديل فاتورة موجودة
             if self.edit_invoice_id is not None:
 
@@ -1299,24 +1861,48 @@ class InvoicesPage(ctk.CTkFrame):
                     self.items,
                     tax_percent=summary["tax_percent"],
                     discount_percent=summary["discount_percent"],
-                    notes=summary["notes"]
+                    notes=summary["notes"],
+                    client_invoice_no=client_invoice_no,
+                    date=invoice_date
                 )
 
                 message = "تم تعديل الفاتورة بنجاح"
 
-            # إنشاء فاتورة جديدة
+            # إنشاء فاتورة جديدة (والدفعات تُسجَّل معها في معاملة واحدة)
             else:
 
-                save_invoice(
+                result = save_invoice_full(
                     client_id,
-                    str(date.today()),
+                    invoice_date,
                     self.items,
                     tax_percent=summary["tax_percent"],
                     discount_percent=summary["discount_percent"],
-                    notes=summary["notes"]
+                    notes=summary["notes"],
+                    client_invoice_no=client_invoice_no,
+                    payment_method=state["method"] if state else "",
+                    payment_details=state["details"] if state else "",
+                    payments=state["lines"] if state else []
                 )
 
-                message = "تم حفظ الفاتورة بنجاح"
+                message = f"تم حفظ الفاتورة {result['invoice_number']} بنجاح"
+
+                if result["paid"] > _EPS:
+                    message += (
+                        f"\nالمدفوع: {format_money(result['paid'])} "
+                        "(سُجّل بسند قبض)"
+                    )
+
+                remaining = round_money(summary["total"] - result["paid"])
+
+                if remaining > _EPS:
+                    message += (
+                        "\nالمتبقي على حساب العميل: "
+                        f"{format_money(remaining)}"
+                    )
+
+        except ValueError as error:
+            messagebox.showerror("خطأ", str(error))
+            return
 
         except Exception as e:
             messagebox.showerror(
@@ -1329,6 +1915,7 @@ class InvoicesPage(ctk.CTkFrame):
         self.items = []
         self.edit_mode = False
         self.edit_invoice_id = None
+        self.edit_collected = 0.0
 
         self.save_btn.configure(
             text="💾 حفظ الفاتورة"
@@ -1340,6 +1927,13 @@ class InvoicesPage(ctk.CTkFrame):
         self.client_var.set("")
         self.reset_invoice_extras()
 
+        self.payment_state = None
+        self._payment_client_id = None
+        self.payment_method_var.set(PAYMENT_PLACEHOLDER)
+        self._apply_payment_mode()
+        self._reset_info_card()
+        self.refresh_invoice_summary()
+
         messagebox.showinfo("تم", message)
 
         # تحديث صفحة الفواتير المحفوظة إن كانت موجودة
@@ -1347,7 +1941,7 @@ class InvoicesPage(ctk.CTkFrame):
 
         if saved_page and saved_page.winfo_exists():
             saved_page.load_invoices()
-    
+
     # ======================
     # تعديل فاتورة محفوظة
     # ======================
@@ -1363,15 +1957,37 @@ class InvoicesPage(ctk.CTkFrame):
             )
             return
 
-        # جلب الأصناف
-        items = get_invoice_items(invoice_id)
-
         invoice_number = invoice_info["invoice_number"]
         client_name = invoice_info["client"]
 
         # تفعيل وضع التعديل
         self.edit_mode = True
         self.edit_invoice_id = invoice_id
+
+        # المحصّل حتى الآن (للعرض فقط)
+        record = next(
+            (inv for inv in get_invoices() if inv["id"] == invoice_id),
+            None
+        )
+        self.edit_collected = float(record["collected"]) if record else 0.0
+
+        self.payment_state = None
+        self._payment_client_id = None
+        self.payment_method_var.set(PAYMENT_PLACEHOLDER)
+        self._apply_payment_mode()
+
+        # بيانات الفاتورة
+        self.invoice_number_label.configure(
+            text=f"رقم أمر الفاتورة:  {invoice_number}"
+        )
+
+        self.client_invoice_no_entry.delete(0, "end")
+        self.client_invoice_no_entry.insert(
+            0, invoice_info.get("client_invoice_no") or ""
+        )
+
+        self.date_entry.delete(0, "end")
+        self.date_entry.insert(0, invoice_info.get("date") or "")
 
         # تحديد العميل
         self.client_var.set(client_name)
@@ -1389,19 +2005,8 @@ class InvoicesPage(ctk.CTkFrame):
             invoice_info.get("notes") or ""
         )
 
-        self.refresh_invoice_summary()
-
-        # تحديث قائمة الأصناف في الذاكرة
-        self.items = []
-
-        for item in items:
-            self.items.append({
-                "name": item[0],
-                "desc": item[1] or "",
-                "qty": item[2],
-                "price": item[3],
-                "total": item[4]
-            })
+        # تحديث قائمة الأصناف في الذاكرة (مع الباركود)
+        self.items = get_invoice_items_full(invoice_id)
 
         # عرض الأصناف وتحديث الإجمالي
         self.refresh_items()
@@ -1410,7 +2015,7 @@ class InvoicesPage(ctk.CTkFrame):
         self.save_btn.configure(
             text="💾 حفظ التعديلات"
         )
-        
+
         messagebox.showinfo(
             "تعديل",
             f"أنت الآن تعدل الفاتورة رقم {invoice_number}"
@@ -1432,10 +2037,19 @@ class InvoicesPage(ctk.CTkFrame):
             )
             return
 
-        items = get_invoice_items(invoice_id)
-
         invoice_number = invoice_info["invoice_number"]
         client_name = invoice_info["client"] or ""
+
+        # وضع الإنشاء (فاتورة جديدة وليس تعديلاً)
+        self.edit_mode = False
+        self.edit_invoice_id = None
+        self.edit_collected = 0.0
+
+        self.payment_state = None
+        self._payment_client_id = None
+        self.payment_method_var.set(PAYMENT_PLACEHOLDER)
+        self._apply_payment_mode()
+        self._reset_info_card()
 
         self.discount_percent_var.set(
             str(invoice_info.get("discount_percent") or 0)
@@ -1451,31 +2065,15 @@ class InvoicesPage(ctk.CTkFrame):
             invoice_info.get("notes") or ""
         )
 
-        self.refresh_invoice_summary()
-
-        # وضع الإنشاء (فاتورة جديدة وليس تعديلاً)
-        self.edit_mode = False
-        self.edit_invoice_id = None
-
         self.save_btn.configure(
             text="💾 حفظ الفاتورة"
         )
 
         self.set_cancel_button_visible(False)
-        
+
         # نسخ العميل والأصناف
         self.client_var.set(client_name)
-
-        self.items = []
-
-        for item in items:
-            self.items.append({
-                "name": item[0],
-                "desc": item[1] or "",
-                "qty": item[2],
-                "price": item[3],
-                "total": item[4]
-            })
+        self.items = get_invoice_items_full(invoice_id)
 
         self.refresh_items()
         self.clear_inputs()
@@ -1524,32 +2122,14 @@ class InvoicesPage(ctk.CTkFrame):
     # ======================
     def preview_and_print(self):
 
-        if not self.items:
+        pdf_path = self._temp_pdf()
 
-            messagebox.showwarning(
-                "تنبيه",
-                "لا توجد أصناف"
-            )
-
+        if not pdf_path:
             return
-
-        client_name = self.client_var.get()
-
-        summary = self.get_invoice_summary(show_errors=True)
-
-        if summary is None:
-            return
-
-        pdf_path = generate_temp_pdf(
-            client_name,
-            self.items,
-            summary
-        )
 
         # فتح الملف
         os.startfile(pdf_path)
-    
-    
+
     # ======================
     # طباعة مباشرة
     # ======================
@@ -1583,7 +2163,8 @@ class InvoicesPage(ctk.CTkFrame):
             tax_amount=target["tax_amount"],
             total=target["total"],
             notes=target["notes"],
-            status=target["status"]
+            status=target["status"],
+            client_invoice_no=target.get("client_invoice_no", "")
         )
 
         try:
@@ -1642,6 +2223,8 @@ class InvoicesPage(ctk.CTkFrame):
     # ======================
     def on_client_changed(self, client):
 
+        self._drop_stale_store_credit()
+
         if not client:
             self.client_balance_label.configure(text="")
             return
@@ -1668,4 +2251,7 @@ class InvoicesPage(ctk.CTkFrame):
         self.item_desc.delete(0, "end")
         self.qty.delete(0, "end")
         self.price.delete(0, "end")
+        self.barcode_entry.delete(0, "end")
+        self.pending_barcode = ""
+        self.scan_status.configure(text="")
         

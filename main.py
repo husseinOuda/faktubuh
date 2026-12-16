@@ -96,7 +96,7 @@ class LoginWindow:
         
         ctk.CTkLabel(
             left_content,
-            text="V: 0.1.9",
+            text="V: 0.2.0",
             font=("Cairo", 13),
             text_color="#dbeafe"
         ).pack(pady=(20,0))

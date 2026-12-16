@@ -1251,7 +1251,8 @@ class SavedInvoicesPage(ctk.CTkFrame):
             tax_amount=target["tax_amount"],
             total=target["total"],
             notes=target["notes"],
-            status=target["status"]
+            status=target["status"],
+            client_invoice_no=target.get("client_invoice_no", "")
         )
 
         os.startfile(file_name)
@@ -1306,7 +1307,8 @@ class SavedInvoicesPage(ctk.CTkFrame):
             tax_amount=target["tax_amount"],
             total=target["total"],
             notes=target["notes"],
-            status=target["status"]
+            status=target["status"],
+            client_invoice_no=target.get("client_invoice_no", "")
         )
 
         PDFPreviewWindow(self, file_name)

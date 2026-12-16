@@ -351,7 +351,7 @@ class FinanceDashboardPage(ctk.CTkFrame):
             f"(مستقل: {money(summary['other_payments'])})",
         )
         self.cards["cash"].set(
-            money(summary["net_cash"]), "المقبوضات − المدفوعات",
+            money(summary["net_cash"]), "المقبوضات النقدية − المدفوعات",
             GREEN if summary["net_cash"] >= 0 else RED,
         )
         self.cards["receivables"].set(
