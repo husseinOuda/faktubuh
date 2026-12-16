@@ -362,11 +362,13 @@ pip install opencv-python pillow zxing-cpp
 ## ⚠ حدود معروفة
 - لا يوجد نظام نقاط ولا قسائم ولا جدول أقساط/تحصيل مجدول بعد؛ تُسجَّل القيمة بالعملة والتفاصيل نصاً.
 - «الدفع عند الاستلام» و«الخصم المباشر» يبقيان ذمة على العميل حتى تُصدر سند قبض عند التحصيل الفعلي.
-- لم تُضف أعمدة رقم فاتورة العميل/طريقة الدفع إلى جدول الفواتير المحفوظة بعد (البيانات متوفرة في `get_invoices()`).
+
+## 📋 الفواتير المحفوظة
+أُضيف عمودا «رقم فاتورة العميل» و«طريقة الدفع» (قابلان للفرز)، ويشمل البحث رقم فاتورة العميل. الفواتير القديمة تظهر فيها «—».
 
 ## الملفات
 - **جديد**: `ui/components/invoice_payment_dialog.py`
-- **معدّل**: `database.py` · `ui/invoices_page.py` · `pdf_generator.py` · `ui/components/invoice_pdf.py` · `ui/saved_invoices_page.py` · `ui/receipts_page.py` (قائمة طرق الدفع الموسّعة) · `ui/finance_dashboard_page.py` · `main.py`
+- **معدّل**: `database.py` · `ui/invoices_page.py` · `pdf_generator.py` · `ui/components/invoice_pdf.py` · `ui/saved_invoices_page.py` (عمودان جديدان) · `ui/receipts_page.py` (قائمة طرق الدفع الموسّعة) · `ui/finance_dashboard_page.py` · `main.py`
 
 ## الترقية
 تُضاف الأعمدة الجديدة تلقائياً. **انسخ `invoices.db` احتياطياً قبل أول تشغيل.**

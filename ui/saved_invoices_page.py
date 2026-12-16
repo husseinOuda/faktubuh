@@ -21,6 +21,7 @@ from pdf_generator import (
 )
 
 from database import (
+    INVOICE_PAYMENT_METHODS,
     get_invoices as db_get_invoices,
     delete_invoice as db_delete_invoice,
     get_invoice_items,
@@ -196,7 +197,7 @@ class SavedInvoicesPage(ctk.CTkFrame):
         self.search_entry = ctk.CTkEntry(
             self,
             textvariable=self.search_var,
-            placeholder_text="🔍 ابحث برقم الفاتورة أو اسم العميل..."
+            placeholder_text="🔍 ابحث برقم الفاتورة أو رقم فاتورة العميل أو اسم العميل..."
         )
         self.search_entry.grid(
             row=3,
@@ -331,17 +332,22 @@ class SavedInvoicesPage(ctk.CTkFrame):
                 "paid",
                 "remaining",
                 "status",
+                "client_no",
+                "method",
                 "no"
             ),
-            # ترتيب عربي: # ثم رقم الفاتورة ... وأخيراً الحالة (من اليمين)
+            # ترتيب عربي: # ثم رقم الفاتورة ثم رقم فاتورة العميل ...
+            # وأخيراً الحالة (من اليمين)
             displaycolumns=rtl_columns(
                 "no",
                 "number",
+                "client_no",
                 "client",
                 "date",
                 "total",
                 "paid",
                 "remaining",
+                "method",
                 "status"
             ),
             show="headings",
@@ -396,6 +402,18 @@ class SavedInvoicesPage(ctk.CTkFrame):
             command=lambda: self.sort_table("status")
         )
 
+        self.invoice_table.heading(
+            "client_no",
+            text="رقم فاتورة العميل",
+            command=lambda: self.sort_table("client_no")
+        )
+
+        self.invoice_table.heading(
+            "method",
+            text="طريقة الدفع",
+            command=lambda: self.sort_table("method")
+        )
+
         # عرض الأعمدة 
         # ======================
         self.invoice_table.column(
@@ -438,6 +456,18 @@ class SavedInvoicesPage(ctk.CTkFrame):
             "remaining",
             width=120,
             anchor="e"
+        )
+
+        self.invoice_table.column(
+            "client_no",
+            width=130,
+            anchor="center"
+        )
+
+        self.invoice_table.column(
+            "method",
+            width=130,
+            anchor="center"
         )
 
         # عمود الترقيم التلقائي
@@ -822,6 +852,10 @@ class SavedInvoicesPage(ctk.CTkFrame):
                     search_text not in str(invoice["invoice_number"]).lower()
                     and
                     search_text not in str(invoice["client"]).lower()
+                    and
+                    search_text not in str(
+                        invoice.get("client_invoice_no", "")
+                    ).lower()
                 ):
                     continue
 
@@ -890,6 +924,10 @@ class SavedInvoicesPage(ctk.CTkFrame):
                     else format_money(invoice["remaining"]),
                     status_label(invoice["status"]) + (
                         " 🗄" if invoice["archived"] else ""
+                    ),
+                    invoice.get("client_invoice_no") or "—",
+                    INVOICE_PAYMENT_METHODS.get(
+                        invoice.get("payment_method"), "—"
                     )
                 ),
                 tags=self._row_status_tag[iid]
@@ -1022,6 +1060,8 @@ class SavedInvoicesPage(ctk.CTkFrame):
             "paid": 4,
             "remaining": 5,
             "status": 6,
+            "client_no": 7,
+            "method": 8,
         }[column]
 
         def sort_key(value):

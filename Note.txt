@@ -1,7 +1,7 @@
 
 إنشاء الفواتير
 
-نريد تطوير هذا الإصدار (0.1.9) ليصبح شاشة إنشاء الفواتير على النحو التالي: 
+تم تطوير هذا الإصدار (0.2.0) ليصبح شاشة إنشاء الفواتير على النحو التالي: 
 
 # إضافة بيانات الفاتورة مثل شاشة أمر شراء جديد في أوامر الشراء: 
 ## رقم أمر الفاتورة
@@ -90,6 +90,7 @@ invoice_system/
 │       ├── client_picker.py
 │       ├── client_dialogs.py
 │       ├── invoice_pdf.py
+│       ├── invoice_payment_dialog.py 
 │       ├── supplier_dialogs.py
 │       ├── goods_receipt_dialogs.py
 │       └── barcode_dialog.py
